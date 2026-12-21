@@ -16,7 +16,7 @@ const client = new Client({
     intents: [
         GatewayIntentBits.Guilds,
         GatewayIntentBits.GuildMessages,
-        GatewayIntentBits.MessageReactions
+        GatewayIntentBits.GuildMessageReactions
     ],
     partials: [
         Partials.Message,
