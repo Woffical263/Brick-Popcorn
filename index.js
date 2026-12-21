@@ -1,3 +1,4 @@
+
 const {
     Client,
     GatewayIntentBits,
@@ -32,6 +33,16 @@ const client = new Client({
     ]
 });
 
+// Calculate the First Popper multiplier.
+function getMultiplier(wins) {
+    return Math.min(3, 1 + (wins - 1) * 0.5);
+}
+
+// Format popcorn balances without unnecessary decimal places.
+function formatPopcorn(amount) {
+    return Number(amount).toFixed(1).replace(/\.0$/, "");
+}
+
 // Slash commands
 const commands = [
     new SlashCommandBuilder()
@@ -58,9 +69,15 @@ async function setupDatabase() {
     await pool.query(`
         CREATE TABLE IF NOT EXISTS wallets (
             user_id VARCHAR(32) PRIMARY KEY,
-            balance BIGINT NOT NULL DEFAULT 0,
+            balance DECIMAL(12,1) NOT NULL DEFAULT 0,
             daily_last_claim BIGINT DEFAULT NULL
         )
+    `);
+
+    // Upgrade existing wallets to support half popcorn.
+    await pool.query(`
+        ALTER TABLE wallets
+        MODIFY balance DECIMAL(12,1) NOT NULL DEFAULT 0
     `);
 
     await pool.query(`
@@ -78,6 +95,21 @@ async function setupDatabase() {
             channel_id VARCHAR(32) NOT NULL,
             created_at BIGINT NOT NULL
         )
+    `);
+
+    // One global First Popper competition.
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS first_popper_state (
+            id INT PRIMARY KEY,
+            current_winner_id VARCHAR(32) DEFAULT NULL,
+            consecutive_wins INT NOT NULL DEFAULT 0
+        )
+    `);
+
+    await pool.execute(`
+        INSERT IGNORE INTO first_popper_state
+            (id, current_winner_id, consecutive_wins)
+        VALUES (1, NULL, 0)
     `);
 
     console.log("🍿 Economy database tables ready!");
@@ -140,8 +172,8 @@ client.on("interactionCreate", async interaction => {
             );
 
             const balance = rows.length
-                ? rows[0].balance
-                : 0;
+                ? formatPopcorn(rows[0].balance)
+                : "0";
 
             const embed = new EmbedBuilder()
                 .setColor(0xF1C40F)
@@ -168,7 +200,7 @@ client.on("interactionCreate", async interaction => {
                     [interaction.user.id]
                 );
 
-                const [rows] = await connection.execute(
+                const [walletRows] = await connection.execute(
                     `SELECT balance, daily_last_claim
                      FROM wallets
                      WHERE user_id = ?
@@ -176,48 +208,70 @@ client.on("interactionCreate", async interaction => {
                     [interaction.user.id]
                 );
 
-                const wallet = rows[0];
+                const wallet = walletRows[0];
                 const now = Date.now();
                 const lastClaim = Number(wallet.daily_last_claim || 0);
 
                 if (lastClaim && now - lastClaim < DAILY_COOLDOWN) {
                     await connection.rollback();
 
-                    const remaining = DAILY_COOLDOWN - (now - lastClaim);
+                    const remaining =
+                        DAILY_COOLDOWN - (now - lastClaim);
+
                     const hours = Math.floor(remaining / 3600000);
                     const minutes = Math.ceil(
                         (remaining % 3600000) / 60000
                     );
 
                     await interaction.reply({
-                        content: `⏳ You've already claimed your daily reward! Come back in **${hours}h ${minutes}m**.`,
+                        content:
+                            `⏳ You've already claimed your daily reward! ` +
+                            `Come back in **${hours}h ${minutes}m**.`,
                         ephemeral: true
                     });
 
                     return;
                 }
 
+                // Read the current global multiplier.
+                const [stateRows] = await connection.execute(
+                    `SELECT consecutive_wins
+                     FROM first_popper_state
+                     WHERE id = 1
+                     FOR SHARE`
+                );
+
+                const wins = Number(stateRows[0].consecutive_wins);
+                const multiplier = wins > 0
+                    ? getMultiplier(wins)
+                    : 1;
+
+                const reward = DAILY_REWARD * multiplier;
+
                 await connection.execute(
                     `UPDATE wallets
                      SET balance = balance + ?,
                          daily_last_claim = ?
                      WHERE user_id = ?`,
-                    [DAILY_REWARD, now, interaction.user.id]
+                    [reward, now, interaction.user.id]
                 );
 
                 await connection.commit();
 
                 const newBalance =
-                    Number(wallet.balance) + DAILY_REWARD;
+                    Number(wallet.balance) + reward;
 
                 const embed = new EmbedBuilder()
                     .setColor(0xF1C40F)
                     .setTitle("🍿 Daily Reward Claimed!")
                     .setDescription(
-                        `You received **${DAILY_REWARD} 🍿**!\n\n` +
-                        `Your new balance is **${newBalance} 🍿**.`
+                        `You received **${formatPopcorn(reward)} 🍿**!\n\n` +
+                        `Multiplier: **${multiplier}x**\n` +
+                        `Your new balance is **${formatPopcorn(newBalance)} 🍿**.`
                     )
-                    .setFooter({ text: "Come back tomorrow for more!" })
+                    .setFooter({
+                        text: "Come back tomorrow for more!"
+                    })
                     .setTimestamp();
 
                 await interaction.reply({ embeds: [embed] });
@@ -294,12 +348,11 @@ client.on("interactionCreate", async interaction => {
     }
 });
 
-// 🍿 FIRST REACTION REWARD
+// FIRST POPPER REACTION SYSTEM
 client.on("messageReactionAdd", async (reaction, user) => {
     try {
         if (user.bot) return;
 
-        // Load partial reaction data if needed
         if (reaction.partial) {
             await reaction.fetch();
         }
@@ -311,18 +364,19 @@ client.on("messageReactionAdd", async (reaction, user) => {
         const message = reaction.message;
 
         if (!message.guild) return;
+        if (!message.author) return;
         if (message.author.id !== BRICKKERNEL_ID) return;
         if (reaction.emoji.name !== "🍿") return;
 
         const connection = await pool.getConnection();
 
-        let awarded = false;
+        let resultData = null;
 
         try {
             await connection.beginTransaction();
 
-            // A unique message ID ensures only one winner.
-            const [result] = await connection.execute(
+            // Prevent multiple awards for the same message.
+            const [insertResult] = await connection.execute(
                 `INSERT IGNORE INTO processed_messages
                     (message_id, guild_id, winner_id, channel_id, created_at)
                  VALUES (?, ?, ?, ?, ?)`,
@@ -335,21 +389,57 @@ client.on("messageReactionAdd", async (reaction, user) => {
                 ]
             );
 
-            if (result.affectedRows === 0) {
+            if (insertResult.affectedRows === 0) {
                 await connection.rollback();
                 return;
             }
 
+            // Lock the global competition state.
+            const [stateRows] = await connection.execute(
+                `SELECT current_winner_id, consecutive_wins
+                 FROM first_popper_state
+                 WHERE id = 1
+                 FOR UPDATE`
+            );
+
+            const state = stateRows[0];
+
+            let wins;
+
+            if (state.current_winner_id === user.id) {
+                wins = Number(state.consecutive_wins) + 1;
+            } else {
+                wins = 1;
+            }
+
+            const multiplier = getMultiplier(wins);
+            const reward = REACTION_REWARD * multiplier;
+
+            // Update the global competition.
+            await connection.execute(
+                `UPDATE first_popper_state
+                 SET current_winner_id = ?,
+                     consecutive_wins = ?
+                 WHERE id = 1`,
+                [user.id, wins]
+            );
+
+            // Award the winner.
             await connection.execute(
                 `INSERT INTO wallets (user_id, balance)
                  VALUES (?, ?)
                  ON DUPLICATE KEY UPDATE
                     balance = balance + VALUES(balance)`,
-                [user.id, REACTION_REWARD]
+                [user.id, reward]
             );
 
             await connection.commit();
-            awarded = true;
+
+            resultData = {
+                wins,
+                multiplier,
+                reward
+            };
 
         } catch (error) {
             await connection.rollback();
@@ -358,9 +448,17 @@ client.on("messageReactionAdd", async (reaction, user) => {
             connection.release();
         }
 
-        if (!awarded) return;
+        if (!resultData) return;
 
-        // Find this server's announcement channel
+        // Get the user's new balance.
+        const [walletRows] = await pool.execute(
+            "SELECT balance FROM wallets WHERE user_id = ?",
+            [user.id]
+        );
+
+        const balance = formatPopcorn(walletRows[0].balance);
+
+        // Find the configured announcement channel.
         const [settings] = await pool.execute(
             `SELECT announcement_channel_id
              FROM guild_settings
@@ -390,7 +488,10 @@ client.on("messageReactionAdd", async (reaction, user) => {
             .setDescription(
                 `Congratulations ${user}!\n\n` +
                 `You were the first to react to [BricKernel's message](${message.url})!\n\n` +
-                `You earned **${REACTION_REWARD} 🍿**!`
+                `**Reward:** ${formatPopcorn(resultData.reward)} 🍿\n` +
+                `**Multiplier:** ${resultData.multiplier}x\n` +
+                `**Consecutive wins:** ${resultData.wins}\n` +
+                `**New balance:** ${balance} 🍿`
             )
             .setFooter({ text: "Brick Popcorn" })
             .setTimestamp();
@@ -398,7 +499,8 @@ client.on("messageReactionAdd", async (reaction, user) => {
         await announcementChannel.send({ embeds: [embed] });
 
         console.log(
-            `🍿 ${user.tag} earned ${REACTION_REWARD} popcorn from ${message.id}`
+            `🍿 ${user.tag} earned ${resultData.reward} popcorn ` +
+            `at ${resultData.multiplier}x (${resultData.wins} consecutive wins).`
         );
 
     } catch (error) {
