@@ -2,26 +2,18 @@
 const mysql = require("mysql2/promise");
 
 const pool = mysql.createPool({
-    host: process.env.DB_HOST,
-    port: Number(process.env.DB_PORT || 3306),
-    user: process.env.DB_USER,
+    host: "127.0.0.1",
+    port: 3306,
+    user: "hokas_sf749c_brickpopcorn",
     password: process.env.DB_PASSWORD,
-    database: process.env.DB_NAME,
-    waitForConnections: true,
-    connectionLimit: 5,
-    queueLimit: 0,
-    ssl: {}
+    database: "hokas_sf749c_brickpopcorn"
 });
 
 async function initializeDatabase() {
-    const connection = await pool.getConnection();
+    const [rows] = await pool.query("SELECT NOW()");
 
-    try {
-        await connection.ping();
-        console.log("🍿 Connected to Brick Popcorn MySQL database!");
-    } finally {
-        connection.release();
-    }
+    console.log("🍿 Connected to Brick Popcorn MySQL!");
+    console.log("Database time:", rows[0]["NOW()"]);
 }
 
 module.exports = {
