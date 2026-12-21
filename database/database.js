@@ -6,7 +6,10 @@ const pool = mysql.createPool({
     port: 3306,
     user: "hokas_sf749c_brickpopcorn",
     password: process.env.DB_PASSWORD,
-    database: "hokas_sf749c_brickpopcorn"
+    database: "hokas_sf749c_brickpopcorn",
+    ssl: {
+        rejectUnauthorized: false
+    }
 });
 
 async function initializeDatabase() {
