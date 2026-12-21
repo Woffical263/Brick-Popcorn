@@ -81,6 +81,10 @@ const commands = [
         .setDescription("Check your Brick Popcorn balance."),
 
     new SlashCommandBuilder()
+        .setName("leaderboard")
+        .setDescription("View the global Brick Popcorn leaderboard."),
+        
+    new SlashCommandBuilder()
         .setName("daily")
         .setDescription("Claim your daily Brick Popcorn!")
         .addBooleanOption(option =>
@@ -252,6 +256,86 @@ client.on("interactionCreate", async interaction => {
                 )
                 .setFooter({ text: "Brick Popcorn Economy" })
                 .setTimestamp();
+
+            await interaction.reply({ embeds: [embed] });
+        }
+
+        // LEADERBOARD
+        else if (interaction.commandName === "leaderboard") {
+            const [topPlayers] = await pool.execute(
+                `SELECT user_id, balance
+                 FROM wallets
+                 ORDER BY balance DESC, user_id ASC
+                 LIMIT 10`
+            );
+
+            const [ownRows] = await pool.execute(
+                `SELECT balance
+                 FROM wallets
+                 WHERE user_id = ?`,
+                [interaction.user.id]
+            );
+
+            let description = "";
+
+            if (topPlayers.length === 0) {
+                description = "Nobody has earned popcorn yet!";
+            } else {
+                for (let i = 0; i < topPlayers.length; i++) {
+                    const player = topPlayers[i];
+
+                    let medal = `**#${i + 1}**`;
+
+                    if (i === 0) medal = "🥇";
+                    else if (i === 1) medal = "🥈";
+                    else if (i === 2) medal = "🥉";
+
+                    let username = `<@${player.user_id}>`;
+
+                    description +=
+                        `${medal} ${username} — **${formatPopcorn(player.balance)} 🍿**\n`;
+                }
+            }
+
+            const embed = new EmbedBuilder()
+                .setColor(0xF1C40F)
+                .setTitle("🏆 Brick Popcorn Leaderboard")
+                .setDescription(description)
+                .setFooter({
+                    text: "Global rankings • Brick Popcorn Economy"
+                })
+                .setTimestamp();
+
+            if (ownRows.length > 0) {
+                const balance = Number(ownRows[0].balance);
+
+                const [rankRows] = await pool.execute(
+                    `SELECT COUNT(*) + 1 AS player_rank
+                     FROM wallets
+                     WHERE balance > ?
+                        OR (balance = ? AND user_id < ?)`,
+                    [
+                        ownRows[0].balance,
+                        ownRows[0].balance,
+                        interaction.user.id
+                    ]
+                );
+
+                const rank = Number(rankRows[0].player_rank);
+
+                if (rank > 10) {
+                    embed.addFields({
+                        name: "📊 Your Position",
+                        value:
+                            `**#${rank}** — ${formatPopcorn(balance)} 🍿`
+                    });
+                }
+            } else {
+                embed.addFields({
+                    name: "📊 Your Position",
+                    value: "You don't have a popcorn wallet yet!"
+                });
+            }
 
             await interaction.reply({ embeds: [embed] });
         }
