@@ -347,7 +347,7 @@ client.on("interactionCreate", async interaction => {
                             content:
                                 `⏳ You've already claimed your daily reward! ` +
                                 `Come back in **${hours}h ${minutes}m**.\n` +
-                                `Purchased extra claims can be redeemed with `/daily extra:true`.`,
+                                `Purchased extra claims can be redeemed with /daily extra:true.`,
                             ephemeral: true
                         });
                     }
