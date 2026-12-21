@@ -1,4 +1,3 @@
-
 const {
     Client,
     GatewayIntentBits,
@@ -18,6 +17,24 @@ const BRICKKERNEL_ID =
 const DAILY_REWARD = 10;
 const DAILY_COOLDOWN = 24 * 60 * 60 * 1000;
 const REACTION_REWARD = 1;
+const BOOST_DURATION = 60 * 60 * 1000;
+
+const SHOP_ITEMS = {
+    boost2: {
+        name: "2x Boost",
+        price: 50,
+        multiplier: 2
+    },
+    boost3: {
+        name: "3x Boost",
+        price: 100,
+        multiplier: 3
+    },
+    extra_daily: {
+        name: "Extra Daily Claim",
+        price: 30
+    }
+};
 
 const client = new Client({
     intents: [
@@ -33,17 +50,31 @@ const client = new Client({
     ]
 });
 
-// Calculate the First Popper multiplier.
 function getMultiplier(wins) {
+    if (wins <= 0) return 1;
     return Math.min(3, 1 + (wins - 1) * 0.5);
 }
 
-// Format popcorn balances without unnecessary decimal places.
 function formatPopcorn(amount) {
     return Number(amount).toFixed(1).replace(/\.0$/, "");
 }
 
-// Slash commands
+function getActiveBoost(inventory) {
+    if (
+        Number(inventory.active_boost_expires_at || 0) >
+        Date.now()
+    ) {
+        return Number(inventory.active_boost_multiplier);
+    }
+
+    return 1;
+}
+
+function getRemainingBoost(inventory) {
+    return Number(inventory.active_boost_expires_at || 0);
+}
+
+// SLASH COMMANDS
 const commands = [
     new SlashCommandBuilder()
         .setName("balance")
@@ -51,7 +82,36 @@ const commands = [
 
     new SlashCommandBuilder()
         .setName("daily")
-        .setDescription("Claim your daily 10 Brick Popcorn!"),
+        .setDescription("Claim your daily Brick Popcorn!")
+        .addBooleanOption(option =>
+            option
+                .setName("extra")
+                .setDescription("Redeem a purchased extra daily claim.")
+                .setRequired(false)
+        ),
+
+    new SlashCommandBuilder()
+        .setName("shop")
+        .setDescription("Browse the Brick Popcorn shop."),
+
+    new SlashCommandBuilder()
+        .setName("buy")
+        .setDescription("Purchase something from the shop.")
+        .addStringOption(option =>
+            option
+                .setName("item")
+                .setDescription("Choose an item to purchase.")
+                .setRequired(true)
+                .addChoices(
+                    { name: "2x Boost - 50 🍿", value: "boost2" },
+                    { name: "3x Boost - 100 🍿", value: "boost3" },
+                    { name: "Extra Daily Claim - 30 🍿", value: "extra_daily" }
+                )
+        ),
+
+    new SlashCommandBuilder()
+        .setName("inventory")
+        .setDescription("View your Brick Popcorn inventory."),
 
     new SlashCommandBuilder()
         .setName("setchannel")
@@ -62,9 +122,10 @@ const commands = [
         .setName("disablechannel")
         .setDescription("Disable the dedicated announcement channel.")
         .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+
 ].map(command => command.toJSON());
 
-// Database setup
+// DATABASE SETUP
 async function setupDatabase() {
     await pool.query(`
         CREATE TABLE IF NOT EXISTS wallets (
@@ -74,7 +135,6 @@ async function setupDatabase() {
         )
     `);
 
-    // Upgrade existing wallets to support half popcorn.
     await pool.query(`
         ALTER TABLE wallets
         MODIFY balance DECIMAL(12,1) NOT NULL DEFAULT 0
@@ -97,7 +157,6 @@ async function setupDatabase() {
         )
     `);
 
-    // One global First Popper competition.
     await pool.query(`
         CREATE TABLE IF NOT EXISTS first_popper_state (
             id INT PRIMARY KEY,
@@ -112,10 +171,20 @@ async function setupDatabase() {
         VALUES (1, NULL, 0)
     `);
 
+    // PERSONAL SHOP INVENTORY
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS shop_inventory (
+            user_id VARCHAR(32) PRIMARY KEY,
+            active_boost_multiplier DECIMAL(3,1) NOT NULL DEFAULT 1.0,
+            active_boost_expires_at BIGINT DEFAULT NULL,
+            extra_daily_claims INT NOT NULL DEFAULT 0
+        )
+    `);
+
     console.log("🍿 Economy database tables ready!");
 }
 
-// Register commands
+// REGISTER COMMANDS
 async function registerCommands() {
     const rest = new REST({ version: "10" })
         .setToken(process.env.DISCORD_TOKEN);
@@ -128,7 +197,7 @@ async function registerCommands() {
     console.log("🍿 Slash commands registered!");
 }
 
-// Bot startup
+// START BOT
 async function startBot() {
     try {
         console.log("🍿 Starting Brick Popcorn...");
@@ -148,7 +217,6 @@ async function startBot() {
     }
 }
 
-// Discord ready
 client.once("clientReady", async () => {
     console.log(`🍿 Brick Popcorn is online as ${client.user.tag}!`);
 
@@ -159,11 +227,12 @@ client.once("clientReady", async () => {
     }
 });
 
-// Slash command handling
+// COMMAND HANDLING
 client.on("interactionCreate", async interaction => {
     if (!interaction.isChatInputCommand()) return;
 
     try {
+
         // BALANCE
         if (interaction.commandName === "balance") {
             const [rows] = await pool.execute(
@@ -189,16 +258,46 @@ client.on("interactionCreate", async interaction => {
 
         // DAILY
         else if (interaction.commandName === "daily") {
+            const extra = interaction.options.getBoolean("extra") || false;
+
             const connection = await pool.getConnection();
 
             try {
                 await connection.beginTransaction();
+
+                // Lock global competition state first.
+                const [stateRows] = await connection.execute(
+                    `SELECT consecutive_wins
+                     FROM first_popper_state
+                     WHERE id = 1
+                     FOR SHARE`
+                );
+
+                const wins = Number(stateRows[0].consecutive_wins);
+                const popperMultiplier = getMultiplier(wins);
 
                 await connection.execute(
                     `INSERT IGNORE INTO wallets (user_id, balance)
                      VALUES (?, 0)`,
                     [interaction.user.id]
                 );
+
+                await connection.execute(
+                    `INSERT IGNORE INTO shop_inventory (user_id)
+                     VALUES (?)`,
+                    [interaction.user.id]
+                );
+
+                const [inventoryRows] = await connection.execute(
+                    `SELECT *
+                     FROM shop_inventory
+                     WHERE user_id = ?
+                     FOR UPDATE`,
+                    [interaction.user.id]
+                );
+
+                const inventory = inventoryRows[0];
+                const boostMultiplier = getActiveBoost(inventory);
 
                 const [walletRows] = await connection.execute(
                     `SELECT balance, daily_last_claim
@@ -210,68 +309,91 @@ client.on("interactionCreate", async interaction => {
 
                 const wallet = walletRows[0];
                 const now = Date.now();
-                const lastClaim = Number(wallet.daily_last_claim || 0);
 
-                if (lastClaim && now - lastClaim < DAILY_COOLDOWN) {
-                    await connection.rollback();
+                if (extra) {
+                    if (Number(inventory.extra_daily_claims) <= 0) {
+                        await connection.rollback();
 
-                    const remaining =
-                        DAILY_COOLDOWN - (now - lastClaim);
+                        return interaction.reply({
+                            content:
+                                "❌ You don't have any extra daily claims! " +
+                                "Purchase one from `/shop`.",
+                            ephemeral: true
+                        });
+                    }
 
-                    const hours = Math.floor(remaining / 3600000);
-                    const minutes = Math.ceil(
-                        (remaining % 3600000) / 60000
+                    await connection.execute(
+                        `UPDATE shop_inventory
+                         SET extra_daily_claims = extra_daily_claims - 1
+                         WHERE user_id = ?`,
+                        [interaction.user.id]
                     );
 
-                    await interaction.reply({
-                        content:
-                            `⏳ You've already claimed your daily reward! ` +
-                            `Come back in **${hours}h ${minutes}m**.`,
-                        ephemeral: true
-                    });
+                } else {
+                    const lastClaim = Number(wallet.daily_last_claim || 0);
 
-                    return;
+                    if (lastClaim && now - lastClaim < DAILY_COOLDOWN) {
+                        await connection.rollback();
+
+                        const remaining =
+                            DAILY_COOLDOWN - (now - lastClaim);
+
+                        const hours = Math.floor(remaining / 3600000);
+                        const minutes = Math.ceil(
+                            (remaining % 3600000) / 60000
+                        );
+
+                        return interaction.reply({
+                            content:
+                                `⏳ You've already claimed your daily reward! ` +
+                                `Come back in **${hours}h ${minutes}m**.\n` +
+                                `Purchased extra claims can be redeemed with `/daily extra:true`.`,
+                            ephemeral: true
+                        });
+                    }
                 }
 
-                // Read the current global multiplier.
-                const [stateRows] = await connection.execute(
-                    `SELECT consecutive_wins
-                     FROM first_popper_state
-                     WHERE id = 1
-                     FOR SHARE`
-                );
+                const totalMultiplier =
+                    popperMultiplier * boostMultiplier;
 
-                const wins = Number(stateRows[0].consecutive_wins);
-                const multiplier = wins > 0
-                    ? getMultiplier(wins)
-                    : 1;
+                const reward = DAILY_REWARD * totalMultiplier;
 
-                const reward = DAILY_REWARD * multiplier;
-
-                await connection.execute(
-                    `UPDATE wallets
-                     SET balance = balance + ?,
-                         daily_last_claim = ?
-                     WHERE user_id = ?`,
-                    [reward, now, interaction.user.id]
-                );
+                if (extra) {
+                    await connection.execute(
+                        `UPDATE wallets
+                         SET balance = balance + ?
+                         WHERE user_id = ?`,
+                        [reward, interaction.user.id]
+                    );
+                } else {
+                    await connection.execute(
+                        `UPDATE wallets
+                         SET balance = balance + ?,
+                             daily_last_claim = ?
+                         WHERE user_id = ?`,
+                        [reward, now, interaction.user.id]
+                    );
+                }
 
                 await connection.commit();
 
-                const newBalance =
-                    Number(wallet.balance) + reward;
+                const newBalance = Number(wallet.balance) + reward;
 
                 const embed = new EmbedBuilder()
                     .setColor(0xF1C40F)
-                    .setTitle("🍿 Daily Reward Claimed!")
+                    .setTitle(
+                        extra
+                            ? "🍿 Extra Daily Claimed!"
+                            : "🍿 Daily Reward Claimed!"
+                    )
                     .setDescription(
                         `You received **${formatPopcorn(reward)} 🍿**!\n\n` +
-                        `Multiplier: **${multiplier}x**\n` +
+                        `First Popper multiplier: **${popperMultiplier}x**\n` +
+                        `Shop boost: **${boostMultiplier}x**\n` +
+                        `Combined multiplier: **${totalMultiplier}x**\n\n` +
                         `Your new balance is **${formatPopcorn(newBalance)} 🍿**.`
                     )
-                    .setFooter({
-                        text: "Come back tomorrow for more!"
-                    })
+                    .setFooter({ text: "Brick Popcorn Economy" })
                     .setTimestamp();
 
                 await interaction.reply({ embeds: [embed] });
@@ -284,7 +406,222 @@ client.on("interactionCreate", async interaction => {
             }
         }
 
-        // SET ANNOUNCEMENT CHANNEL
+        // SHOP
+        else if (interaction.commandName === "shop") {
+            const embed = new EmbedBuilder()
+                .setColor(0xF1C40F)
+                .setTitle("🍿 Brick Popcorn Shop")
+                .setDescription(
+                    "Spend your popcorn on rewards and boosts!\n\n" +
+                    "**2x Boost — 50 🍿**\n" +
+                    "Double your rewards for 1 hour.\n\n" +
+                    "**3x Boost — 100 🍿**\n" +
+                    "Triple your rewards for 1 hour.\n\n" +
+                    "**Extra Daily Claim — 30 🍿**\n" +
+                    "Purchase another daily reward of 10 🍿.\n\n" +
+                    "Use `/buy` to purchase an item."
+                )
+                .setFooter({
+                    text: "Boosts multiply with your First Popper multiplier."
+                });
+
+            await interaction.reply({ embeds: [embed] });
+        }
+
+        // BUY
+        else if (interaction.commandName === "buy") {
+            const itemKey = interaction.options.getString("item");
+            const item = SHOP_ITEMS[itemKey];
+
+            if (!item) {
+                return interaction.reply({
+                    content: "❌ That shop item doesn't exist.",
+                    ephemeral: true
+                });
+            }
+
+            const connection = await pool.getConnection();
+
+            try {
+                await connection.beginTransaction();
+
+                await connection.execute(
+                    `INSERT IGNORE INTO shop_inventory (user_id)
+                     VALUES (?)`,
+                    [interaction.user.id]
+                );
+
+                const [inventoryRows] = await connection.execute(
+                    `SELECT *
+                     FROM shop_inventory
+                     WHERE user_id = ?
+                     FOR UPDATE`,
+                    [interaction.user.id]
+                );
+
+                const inventory = inventoryRows[0];
+                const now = Date.now();
+
+                // Prevent replacing an active boost.
+                if (
+                    item.multiplier &&
+                    Number(inventory.active_boost_expires_at || 0) > now
+                ) {
+                    await connection.rollback();
+
+                    const expiry = Math.floor(
+                        Number(inventory.active_boost_expires_at) / 1000
+                    );
+
+                    return interaction.reply({
+                        content:
+                            `⏳ You already have an active boost! ` +
+                            `It expires <t:${expiry}:R>.`,
+                        ephemeral: true
+                    });
+                }
+
+                await connection.execute(
+                    `INSERT IGNORE INTO wallets (user_id, balance)
+                     VALUES (?, 0)`,
+                    [interaction.user.id]
+                );
+
+                const [walletRows] = await connection.execute(
+                    `SELECT balance
+                     FROM wallets
+                     WHERE user_id = ?
+                     FOR UPDATE`,
+                    [interaction.user.id]
+                );
+
+                const balance = Number(walletRows[0].balance);
+
+                if (balance < item.price) {
+                    await connection.rollback();
+
+                    return interaction.reply({
+                        content:
+                            `❌ You need **${item.price} 🍿** to purchase ` +
+                            `this item, but you only have **${formatPopcorn(balance)} 🍿**.`,
+                        ephemeral: true
+                    });
+                }
+
+                await connection.execute(
+                    `UPDATE wallets
+                     SET balance = balance - ?
+                     WHERE user_id = ?`,
+                    [item.price, interaction.user.id]
+                );
+
+                if (item.multiplier) {
+                    await connection.execute(
+                        `UPDATE shop_inventory
+                         SET active_boost_multiplier = ?,
+                             active_boost_expires_at = ?
+                         WHERE user_id = ?`,
+                        [
+                            item.multiplier,
+                            now + BOOST_DURATION,
+                            interaction.user.id
+                        ]
+                    );
+                } else {
+                    await connection.execute(
+                        `UPDATE shop_inventory
+                         SET extra_daily_claims = extra_daily_claims + 1
+                         WHERE user_id = ?`,
+                        [interaction.user.id]
+                    );
+                }
+
+                await connection.commit();
+
+                const embed = new EmbedBuilder()
+                    .setColor(0x2ECC71)
+                    .setTitle("🛒 Purchase Successful!")
+                    .setDescription(
+                        `You purchased **${item.name}**!\n\n` +
+                        `Cost: **${item.price} 🍿**\n` +
+                        `Remaining balance: **${formatPopcorn(balance - item.price)} 🍿**`
+                    )
+                    .setFooter({ text: "Thank you for shopping!" })
+                    .setTimestamp();
+
+                if (item.multiplier) {
+                    embed.addFields({
+                        name: "Boost expires",
+                        value: `<t:${Math.floor((now + BOOST_DURATION) / 1000)}:R>`
+                    });
+                } else {
+                    embed.addFields({
+                        name: "Extra daily claims",
+                        value:
+                            `${Number(inventory.extra_daily_claims) + 1}`
+                    });
+                }
+
+                await interaction.reply({ embeds: [embed] });
+
+            } catch (error) {
+                await connection.rollback();
+                throw error;
+            } finally {
+                connection.release();
+            }
+        }
+
+        // INVENTORY
+        else if (interaction.commandName === "inventory") {
+            const [rows] = await pool.execute(
+                `SELECT *
+                 FROM shop_inventory
+                 WHERE user_id = ?`,
+                [interaction.user.id]
+            );
+
+            const inventory = rows[0] || {
+                active_boost_multiplier: 1,
+                active_boost_expires_at: null,
+                extra_daily_claims: 0
+            };
+
+            const boostMultiplier = getActiveBoost(inventory);
+            const expiry = getRemainingBoost(inventory);
+
+            let boostDescription = "No active shop boost.";
+
+            if (boostMultiplier > 1) {
+                boostDescription =
+                    `**${boostMultiplier}x Boost**\n` +
+                    `Expires <t:${Math.floor(expiry / 1000)}:R>.`;
+            }
+
+            const embed = new EmbedBuilder()
+                .setColor(0xF1C40F)
+                .setTitle(`🍿 ${interaction.user.username}'s Inventory`)
+                .addFields(
+                    {
+                        name: "⚡ Active Boost",
+                        value: boostDescription,
+                        inline: false
+                    },
+                    {
+                        name: "🎁 Extra Daily Claims",
+                        value: `**${Number(inventory.extra_daily_claims)}** available`,
+                        inline: false
+                    }
+                )
+                .setFooter({
+                    text: "Use /shop to purchase more items."
+                })
+                .setTimestamp();
+
+            await interaction.reply({ embeds: [embed] });
+        }
+
+        // SET CHANNEL
         else if (interaction.commandName === "setchannel") {
             if (!interaction.guild) {
                 return interaction.reply({
@@ -310,7 +647,7 @@ client.on("interactionCreate", async interaction => {
             });
         }
 
-        // DISABLE ANNOUNCEMENT CHANNEL
+        // DISABLE CHANNEL
         else if (interaction.commandName === "disablechannel") {
             if (!interaction.guild) {
                 return interaction.reply({
@@ -375,7 +712,6 @@ client.on("messageReactionAdd", async (reaction, user) => {
         try {
             await connection.beginTransaction();
 
-            // Prevent multiple awards for the same message.
             const [insertResult] = await connection.execute(
                 `INSERT IGNORE INTO processed_messages
                     (message_id, guild_id, winner_id, channel_id, created_at)
@@ -394,7 +730,7 @@ client.on("messageReactionAdd", async (reaction, user) => {
                 return;
             }
 
-            // Lock the global competition state.
+            // Lock global competition state.
             const [stateRows] = await connection.execute(
                 `SELECT current_winner_id, consecutive_wins
                  FROM first_popper_state
@@ -404,18 +740,34 @@ client.on("messageReactionAdd", async (reaction, user) => {
 
             const state = stateRows[0];
 
-            let wins;
+            const wins = state.current_winner_id === user.id
+                ? Number(state.consecutive_wins) + 1
+                : 1;
 
-            if (state.current_winner_id === user.id) {
-                wins = Number(state.consecutive_wins) + 1;
-            } else {
-                wins = 1;
-            }
+            const popperMultiplier = getMultiplier(wins);
 
-            const multiplier = getMultiplier(wins);
-            const reward = REACTION_REWARD * multiplier;
+            await connection.execute(
+                `INSERT IGNORE INTO shop_inventory (user_id)
+                 VALUES (?)`,
+                [user.id]
+            );
 
-            // Update the global competition.
+            const [inventoryRows] = await connection.execute(
+                `SELECT *
+                 FROM shop_inventory
+                 WHERE user_id = ?
+                 FOR UPDATE`,
+                [user.id]
+            );
+
+            const inventory = inventoryRows[0];
+            const boostMultiplier = getActiveBoost(inventory);
+
+            const totalMultiplier =
+                popperMultiplier * boostMultiplier;
+
+            const reward = REACTION_REWARD * totalMultiplier;
+
             await connection.execute(
                 `UPDATE first_popper_state
                  SET current_winner_id = ?,
@@ -424,7 +776,6 @@ client.on("messageReactionAdd", async (reaction, user) => {
                 [user.id, wins]
             );
 
-            // Award the winner.
             await connection.execute(
                 `INSERT INTO wallets (user_id, balance)
                  VALUES (?, ?)
@@ -437,7 +788,9 @@ client.on("messageReactionAdd", async (reaction, user) => {
 
             resultData = {
                 wins,
-                multiplier,
+                popperMultiplier,
+                boostMultiplier,
+                totalMultiplier,
                 reward
             };
 
@@ -450,7 +803,6 @@ client.on("messageReactionAdd", async (reaction, user) => {
 
         if (!resultData) return;
 
-        // Get the user's new balance.
         const [walletRows] = await pool.execute(
             "SELECT balance FROM wallets WHERE user_id = ?",
             [user.id]
@@ -458,7 +810,6 @@ client.on("messageReactionAdd", async (reaction, user) => {
 
         const balance = formatPopcorn(walletRows[0].balance);
 
-        // Find the configured announcement channel.
         const [settings] = await pool.execute(
             `SELECT announcement_channel_id
              FROM guild_settings
@@ -488,8 +839,11 @@ client.on("messageReactionAdd", async (reaction, user) => {
             .setDescription(
                 `Congratulations ${user}!\n\n` +
                 `You were the first to react to [BricKernel's message](${message.url})!\n\n` +
-                `**Reward:** ${formatPopcorn(resultData.reward)} 🍿\n` +
-                `**Multiplier:** ${resultData.multiplier}x\n` +
+                `**Base reward:** ${REACTION_REWARD} 🍿\n` +
+                `**First Popper multiplier:** ${resultData.popperMultiplier}x\n` +
+                `**Shop boost:** ${resultData.boostMultiplier}x\n` +
+                `**Total multiplier:** ${resultData.totalMultiplier}x\n` +
+                `**You earned:** ${formatPopcorn(resultData.reward)} 🍿\n` +
                 `**Consecutive wins:** ${resultData.wins}\n` +
                 `**New balance:** ${balance} 🍿`
             )
@@ -500,7 +854,7 @@ client.on("messageReactionAdd", async (reaction, user) => {
 
         console.log(
             `🍿 ${user.tag} earned ${resultData.reward} popcorn ` +
-            `at ${resultData.multiplier}x (${resultData.wins} consecutive wins).`
+            `at ${resultData.totalMultiplier}x total multiplier.`
         );
 
     } catch (error) {
