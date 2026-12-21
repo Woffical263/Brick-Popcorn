@@ -1,0 +1,15 @@
+
+{
+  "name": "brick-popcorn",
+  "version": "1.0.0",
+  "description": "The official Brick Popcorn Discord bot",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "discord.js": "^14.22.1",
+    "better-sqlite3": "^12.4.1",
+    "dotenv": "^16.4.7"
+  }
+}
