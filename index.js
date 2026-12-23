@@ -686,6 +686,7 @@ Attempts used: **${Number(game.attempts)}/5**.`,
             const connection = await pool.getConnection();
 
             try {
+                await interaction.deferReply();
                 await connection.beginTransaction();
                 await connection.execute(
                     `INSERT IGNORE INTO wallets (user_id, balance) VALUES (?, 0)`,
