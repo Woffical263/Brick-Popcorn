@@ -764,6 +764,7 @@ Attempts used: **${Number(game.attempts)}/5**.`,
             ];
 
             try {
+                await interaction.deferReply();
                 await connection.beginTransaction();
 
                 const [stateRows] = await connection.execute(
